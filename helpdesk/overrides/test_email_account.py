@@ -1,6 +1,6 @@
 import unittest
 from email import message_from_string
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import frappe
 
@@ -8,7 +8,13 @@ import frappe
 from frappe.email.doctype.email_account import test_email_account as frappe_email_tests
 from frappe.tests.utils import FrappeTestCase
 
-from helpdesk.overrides.email_account import _failed_recipient, auto_generated_reason
+from helpdesk.overrides.email_account import (
+    DEADLOCK_RETRIES,
+    CustomEmailAccount,
+    _failed_recipient,
+    auto_generated_reason,
+    get_messages_with_deadlock_retry,
+)
 from helpdesk.test_utils import make_ticket
 
 # Real Gmail DSN headers -- the shape that caused the 95-mail loop on ticket 74703
@@ -266,6 +272,110 @@ class TestHandleBadEmailsRecordsAllTransports(FrappeTestCase):
         )
         self.assertIsNotNone(row)
         self.assertEqual(row.email_account, account.name)
+
+
+class FakeEmailServer:
+    """Only the surface the fetch and the retry helper actually touch."""
+
+    def __init__(self, failures=0):
+        self.failures = failures
+        self.calls = []
+        self.settings = frappe._dict(email_account="SOLVEC - Ressources Humaines")
+
+    def select_imap_folder(self, folder):
+        return True
+
+    def get_messages(self, folder="INBOX"):
+        self.calls.append(folder)
+        if len(self.calls) <= self.failures:
+            raise frappe.QueryDeadlockError(
+                1020, "Record has changed since last read in table 'tabCommunication'"
+            )
+        return {"latest_messages": [], "uid_list": []}
+
+    def logout(self):
+        pass
+
+
+class TestDeadlockRetry(unittest.TestCase):
+    """check_imap_uidvalidity() resets the uid of every Communication of the account
+    with one mass UPDATE. MariaDB 1020 (ER_CHECKREAD) aborted the whole pull; the
+    fetch is replayed now, within bounds, and only the last failure escapes."""
+
+    EMPTY = {"latest_messages": [], "uid_list": []}
+
+    def test_successful_fetch_is_not_replayed(self):
+        server = FakeEmailServer()
+        with patch("time.sleep") as sleep:
+            result = get_messages_with_deadlock_retry(server, '"INBOX"')
+        self.assertEqual(result, self.EMPTY)
+        self.assertEqual(server.calls, ['"INBOX"'])
+        sleep.assert_not_called()
+
+    def test_deadlock_is_replayed_with_backoff(self):
+        server = FakeEmailServer(failures=2)
+        with patch("time.sleep") as sleep, patch.object(frappe, "logger"):
+            result = get_messages_with_deadlock_retry(server, '"INBOX"')
+        self.assertEqual(result, self.EMPTY)
+        self.assertEqual(len(server.calls), 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.0])
+
+    def test_deadlock_retries_are_bounded(self):
+        server = FakeEmailServer(failures=99)
+        with patch("time.sleep") as sleep, patch.object(frappe, "logger"):
+            with self.assertRaises(frappe.QueryDeadlockError):
+                get_messages_with_deadlock_retry(server, '"INBOX"')
+        self.assertEqual(len(server.calls), DEADLOCK_RETRIES + 1)
+        self.assertEqual(len(sleep.call_args_list), DEADLOCK_RETRIES)
+
+    def test_other_errors_are_not_replayed(self):
+        server = FakeEmailServer()
+        server.get_messages = Mock(side_effect=ValueError("boom"))
+        with patch("time.sleep") as sleep:
+            with self.assertRaises(ValueError):
+                get_messages_with_deadlock_retry(server, '"INBOX"')
+        sleep.assert_not_called()
+
+
+class TestInboundMailDeadlockRecovery(unittest.TestCase):
+    """The reported failure: the pull stopped at check_imap_uidvalidity and logged
+    "Error while connecting to email account SOLVEC - Ressources Humaines"."""
+
+    def make_account(self, server):
+        account = CustomEmailAccount.__new__(CustomEmailAccount)
+        account.name = "SOLVEC - Ressources Humaines"
+        account.enable_incoming = 1
+        account.service = "IMAP"
+        account.use_imap = 1
+        account.email_sync_option = "ALL"
+        account.imap_folder = [
+            frappe._dict(folder_name="INBOX", uidvalidity=1, append_to=None)
+        ]
+        account.build_email_sync_rule = Mock(return_value="UID 1:2")
+        account.get_incoming_server = Mock(return_value=server)
+        account.log_error = Mock()
+        return account
+
+    def test_one_deadlock_no_longer_aborts_the_pull(self):
+        server = FakeEmailServer(failures=1)
+        account = self.make_account(server)
+        with patch("time.sleep"), patch.object(frappe, "logger"):
+            mails = account.get_inbound_mails()
+        self.assertEqual(mails, [])
+        account.log_error.assert_not_called()
+        self.assertEqual(len(server.calls), 2)
+
+    def test_exhausted_retries_log_the_account_as_before(self):
+        server = FakeEmailServer(failures=99)
+        account = self.make_account(server)
+        with patch("time.sleep"), patch.object(frappe, "logger"):
+            mails = account.get_inbound_mails()
+        self.assertEqual(mails, [])
+        account.log_error.assert_called_once()
+        self.assertIn(
+            "Error while connecting to email account",
+            account.log_error.call_args.kwargs["title"],
+        )
 
 
 if __name__ == "__main__":

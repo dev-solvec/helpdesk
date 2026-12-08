@@ -1,4 +1,5 @@
 import re
+import time
 from email import message_from_string
 
 import frappe
@@ -8,6 +9,13 @@ from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from frappe.email.receive import InboundMail
 from frappe.utils import parse_addr
+
+# check_imap_uidvalidity() rewrites the uid of every Communication of the account
+# with one mass UPDATE; MariaDB aborts it with 1020 when another writer commits in
+# between. Two replays, 0.5 s then 1 s apart, cover that window without stalling
+# a pull; past them the account still fails exactly as before.
+DEADLOCK_RETRIES = 2
+DEADLOCK_BACKOFF = 0.5
 
 
 def auto_generated_reason(msg) -> str | None:
@@ -52,6 +60,37 @@ def _failed_recipient(msg) -> str | None:
             if ";" in recipient:
                 return recipient.split(";", 1)[1].strip()
     return None
+
+
+def get_messages_with_deadlock_retry(server, folder):
+    """``server.get_messages()``, replayed when MariaDB aborts on tabCommunication.
+
+    ``check_imap_uidvalidity()`` resets the uid of every Communication of the account
+    through one mass UPDATE. MariaDB answers 1020 -- "Record has changed since last
+    read in table ...; try restarting transaction" (ER_CHECKREAD, which Frappe raises
+    as ``QueryDeadlockError``) -- when another writer commits a matching row between
+    that statement's read and its write. The statement only flips uid to -1 and
+    nothing of the fetch is persisted yet, so replaying it is safe; the connection
+    stays usable, so an in-place retry keeps whatever this pull already wrote (the
+    parked-mail notices) instead of rolling the transaction back. The last attempt
+    re-raises: the caller still logs the account as failed, as it always did.
+    """
+    for attempt in range(DEADLOCK_RETRIES + 1):
+        try:
+            return server.get_messages(folder=folder)
+        except frappe.QueryDeadlockError:
+            if attempt == DEADLOCK_RETRIES:
+                raise
+            delay = DEADLOCK_BACKOFF * 2**attempt
+            frappe.logger().warning(
+                "Retrying fetch of %s on %s after a deadlock (%s/%s) in %ss",
+                folder,
+                server.settings.get("email_account"),
+                attempt + 1,
+                DEADLOCK_RETRIES + 1,
+                delay,
+            )
+            time.sleep(delay)
 
 
 class CustomInboundMail(InboundMail):
@@ -247,8 +286,8 @@ class CustomEmailAccount(EmailAccount):
                         if email_server.select_imap_folder(folder.folder_name):
                             email_server.settings["uid_validity"] = folder.uidvalidity
                             messages = (
-                                email_server.get_messages(
-                                    folder=f'"{folder.folder_name}"'
+                                get_messages_with_deadlock_retry(
+                                    email_server, f'"{folder.folder_name}"'
                                 )
                                 or {}
                             )
